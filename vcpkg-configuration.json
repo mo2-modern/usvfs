@@ -15,7 +15,7 @@
       "kind": "git",
       "repository": "https://github.com/mo2-modern/vcpkg-registry",
       "baseline": "b30c4220b422bd58b18dc28e92337a20127cb1e2",
-      "packages": ["asmjit", "spdlog"]
+      "packages": ["asmjit"]
     }
   ]
 }

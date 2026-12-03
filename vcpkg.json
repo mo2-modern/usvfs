@@ -1,7 +1,11 @@
 {
   "dependencies": [
     "asmjit",
-    "spdlog",
+    {
+      "name": "spdlog",
+      "default-features": false,
+      "features": ["tz-offset", "wchar"]
+    },
     "libudis86",
     "boost-algorithm",
     "boost-any",
