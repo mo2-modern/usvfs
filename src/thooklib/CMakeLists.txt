@@ -29,7 +29,7 @@ source_group("" FILES ${sources})
 
 add_library(thooklib STATIC ${sources})
 # asmjit is part of thooklib's PUBLIC interface: ttrampolinepool.h includes
-# <asmjit/asmjit.h> and its member signatures take asmjit::X86Assembler&. Linking
+# <asmjit/x86.h> and its member signatures take asmjit::x86::Assembler&. Linking
 # it PRIVATE withheld asmjit's ASMJIT_STATIC usage requirement from consumers, so
 # usvfs_dll compiled those headers with ASMJIT_API = __declspec(dllimport) and
 # imported symbols that live in a static lib (LNK4217/LNK4286 at every link).

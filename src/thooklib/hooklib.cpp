@@ -23,7 +23,7 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include <boost/predef.h>
 #include <map>
 #pragma warning(push, 3)
-#include <asmjit/asmjit.h>
+#include <asmjit/x86.h>
 #pragma warning(pop)
 #include "hooklib.h"
 #include "ttrampolinepool.h"

@@ -33,6 +33,63 @@ using namespace asmjit::x86;
 
 using namespace usvfs::shared;
 
+namespace
+{
+
+// A code holder for the architecture this library is built for. asmjit does not
+// assert on an instruction it cannot encode: it reports the error to this handler and
+// carries on. The first error is kept, and no code leaves the holder after one.
+class HostCode : public ErrorHandler
+{
+public:
+  CodeHolder code;
+
+  HostCode()
+  {
+    check(code.init(Environment::host()));
+    code.set_error_handler(this);
+  }
+
+  void handle_error(asmjit::Error err, const char* message, BaseEmitter*) override
+  {
+    if (m_Error == asmjit::Error::kOk) {
+      m_Error   = err;
+      m_Message = (message != nullptr) ? message : stringify_error(err);
+    }
+  }
+
+  // counterpart of the old X86Assembler::relocCode(): resolves the code for its final
+  // address and copies it there
+  size_t relocateTo(LPVOID destination)
+  {
+    check(code.flatten());
+    check(code.relocate_to_base(reinterpret_cast<uintptr_t>(destination)));
+    const size_t size = code.code_size();
+    if (size == 0) {
+      throw std::runtime_error("asmjit: no code was generated");
+    }
+    check(code.copy_flattened_data(destination, size));
+    return size;
+  }
+
+private:
+  // throws if asmjit reported an error, now or earlier
+  void check(asmjit::Error err) const
+  {
+    if (m_Error != asmjit::Error::kOk) {
+      throw std::runtime_error("asmjit: " + m_Message);
+    }
+    if (err != asmjit::Error::kOk) {
+      throw std::runtime_error(std::string("asmjit: ") + stringify_error(err));
+    }
+  }
+
+  asmjit::Error m_Error = asmjit::Error::kOk;
+  std::string m_Message;
+};
+
+}  // namespace
+
 namespace HookLib
 {
 
@@ -76,9 +133,9 @@ void TrampolinePool::setBlock(bool block)
 
 #if BOOST_ARCH_X86_64
 // push all registers (except rax) and flags to the stack
-static void pushAll(X86Assembler& assembler)
+static void pushAll(x86::Assembler& assembler)
 {
-  assembler.pushf();
+  assembler.pushfq();
   assembler.push(rcx);
   assembler.push(rdx);
   assembler.push(rbx);
@@ -96,7 +153,7 @@ static void pushAll(X86Assembler& assembler)
 }
 
 // pop all registers (except rax) and flags from stack
-static void popAll(X86Assembler& assembler)
+static void popAll(x86::Assembler& assembler)
 {
   assembler.pop(r15);
   assembler.pop(r14);
@@ -112,14 +169,14 @@ static void popAll(X86Assembler& assembler)
   assembler.pop(rbx);
   assembler.pop(rdx);
   assembler.pop(rcx);
-  assembler.popf();
+  assembler.popfq();
 }
 #endif  // BOOST_ARCH_X86_64
 
 void TrampolinePool::addBarrier(LPVOID rerouteAddr, LPVOID original,
-                                X86Assembler& assembler)
+                                x86::Assembler& assembler)
 {
-  Label skipLabel = assembler.newLabel();
+  Label skipLabel = assembler.new_label();
 
 #if BOOST_ARCH_X86_64
   pushAll(assembler);
@@ -156,12 +213,13 @@ void TrampolinePool::addBarrier(LPVOID rerouteAddr, LPVOID original,
   popAll(assembler);
   assembler.pop(r10);   // get the result from the replacement function to a register
   assembler.push(rax);  // push the original return address back on the stack
-  assembler.mov(rax, r10);  // move result of actual call to rax
-  assembler.ret();          // return, using the original return address
-#else                       // BOOST_ARCH_X86_64
+  // mod_rm() pins this mov to the encoding the previous asmjit emitted (8B /r)
+  assembler.mod_rm().mov(rax, r10);  // move result of actual call to rax
+  assembler.ret();                   // return, using the original return address
+#else                                // BOOST_ARCH_X86_64
   assembler.push(imm(void_ptr_cast<int32_t>(
       original)));  // push original function, as parameter to barrier
-  assembler.mov(ecx, (Ptr) static_cast<void*>(TrampolinePool::barrier));
+  assembler.mov(ecx, (uintptr_t)static_cast<void*>(TrampolinePool::barrier));
   assembler.call(ecx);  // call barrier function
   assembler.cmp(eax, 0);
   assembler.jz(skipLabel);  // if barrier is locked, jump to end of function
@@ -171,21 +229,22 @@ void TrampolinePool::addBarrier(LPVOID rerouteAddr, LPVOID original,
   assembler.mov(dword_ptr(eax), ecx);  // store that return address in the variable
                                        // supplied by the barrier function
 
-  assembler.mov(eax, (Ptr) static_cast<void*>(rerouteAddr));
+  assembler.mov(eax, (uintptr_t)static_cast<void*>(rerouteAddr));
   assembler.call(eax);  // call replacement function (pointer was stored in front of the
                         // trampoline) (this function gets the parameters that were on
                         // the stack already and cleans
                         //  them up itself (stdcall convention))
   assembler.push(eax);  // save away result
   assembler.push(imm(void_ptr_cast<int32_t>(original)));  // open the barrier again
-  assembler.mov(eax, (Ptr) static_cast<void*>(TrampolinePool::release));
+  assembler.mov(eax, (uintptr_t)static_cast<void*>(TrampolinePool::release));
   assembler.call(eax);
-  assembler.pop(ecx);       // pop the result from the actual call to ecx
-  assembler.push(eax);      // push the original return address (returned by
-                            // TTrampolinePool::release) back on the stack
-  assembler.mov(eax, ecx);  // move result of actual call to eax
-  assembler.ret();          // return, using the original return address
-#endif                      // BOOST_ARCH_X86_64
+  assembler.pop(ecx);   // pop the result from the actual call to ecx
+  assembler.push(eax);  // push the original return address (returned by
+                        // TTrampolinePool::release) back on the stack
+  // mod_rm() pins this mov to the encoding the previous asmjit emitted (8B /r)
+  assembler.mod_rm().mov(eax, ecx);  // move result of actual call to eax
+  assembler.ret();                   // return, using the original return address
+#endif                               // BOOST_ARCH_X86_64
 
   assembler.bind(skipLabel);
 }
@@ -223,16 +282,16 @@ LPVOID TrampolinePool::storeStub(LPVOID reroute, LPVOID original, LPVOID returnA
   spot = AddrAdd(spot, sizeof(LPVOID));
   bufferList.offset += sizeof(LPVOID);
 
-  JitRuntime runtime;
+  HostCode holder;
 #if BOOST_ARCH_X86_64
-  X86Assembler assembler(&runtime);
+  x86::Assembler assembler(&holder.code);
 #else
-  X86Assembler assembler(&runtime);
+  x86::Assembler assembler(&holder.code);
 #endif
   addCallToStub(assembler, original, reroute);
   addAbsoluteJump(assembler, reinterpret_cast<uint64_t>(returnAddress));
 
-  size_t codeSize = assembler.getCodeSize();
+  size_t codeSize = holder.code.code_size();
 
   m_MaxTrampolineSize =
       std::max(m_MaxTrampolineSize, static_cast<int>(codeSize + sizeof(LPVOID)));
@@ -245,11 +304,8 @@ LPVOID TrampolinePool::storeStub(LPVOID reroute, LPVOID original, LPVOID returnA
     return storeStub(reroute, original, returnAddress);
   }
 
-  // adjust relative jumps for move to buffer
-  codeSize = assembler.relocCode(spot);
-
-  uint8_t* code = assembler.getBuffer();
-  memcpy(spot, code, codeSize);
+  // adjust relative jumps for move to buffer and copy the code there
+  codeSize = holder.relocateTo(spot);
 
   bufferList.offset += codeSize;
 
@@ -272,8 +328,8 @@ LPVOID TrampolinePool::storeTrampoline(LPVOID reroute, LPVOID original,
   spot = AddrAdd(spot, sizeof(LPVOID));
   bufferList.offset += sizeof(LPVOID);
 
-  JitRuntime runtime;
-  X86Assembler assembler(&runtime);
+  HostCode holder;
+  x86::Assembler assembler(&holder.code);
   addBarrier(reroute, original, assembler);
 #if BOOST_ARCH_X86_64
   assembler.mov(rax, imm((intptr_t)(void*)(returnAddress)));
@@ -282,7 +338,7 @@ LPVOID TrampolinePool::storeTrampoline(LPVOID reroute, LPVOID original,
   assembler.mov(eax, imm((intptr_t)(void*)(returnAddress)));
   assembler.jmp(eax);
 #endif
-  size_t codeSize = assembler.getCodeSize();
+  size_t codeSize = holder.code.code_size();
 
   m_MaxTrampolineSize =
       std::max(m_MaxTrampolineSize, static_cast<int>(codeSize + sizeof(LPVOID)));
@@ -295,19 +351,15 @@ LPVOID TrampolinePool::storeTrampoline(LPVOID reroute, LPVOID original,
     return storeTrampoline(reroute, original, returnAddress);
   }
 
-  // adjust relative jumps for move to buffer
-  codeSize = assembler.relocCode(spot);
-
-  // copy code to buffer
-  uint8_t* code = assembler.getBuffer();
-  memcpy(spot, code, codeSize);
+  // adjust relative jumps for move to buffer and copy the code there
+  codeSize = holder.relocateTo(spot);
 
   bufferList.offset += codeSize;
   return spot;
 }
 
 #if BOOST_ARCH_X86_64
-void TrampolinePool::copyCode(X86Assembler& assembler, LPVOID source, size_t numBytes)
+void TrampolinePool::copyCode(x86::Assembler& assembler, LPVOID source, size_t numBytes)
 {
   static UDis86Wrapper disasm;
 
@@ -334,7 +386,7 @@ void TrampolinePool::copyCode(X86Assembler& assembler, LPVOID source, size_t num
 }
 #endif
 
-void TrampolinePool::addCallToStub(X86Assembler& assembler, LPVOID original,
+void TrampolinePool::addCallToStub(x86::Assembler& assembler, LPVOID original,
                                    LPVOID reroute)
 {
 #if BOOST_ARCH_X86_64
@@ -353,7 +405,7 @@ void TrampolinePool::addCallToStub(X86Assembler& assembler, LPVOID original,
 #endif  // BOOST_ARCH_X86_64
 }
 
-void TrampolinePool::addAbsoluteJump(X86Assembler& assembler, uint64_t destination)
+void TrampolinePool::addAbsoluteJump(x86::Assembler& assembler, uint64_t destination)
 {
 #if BOOST_ARCH_X86_64
   assembler.push(rax);
@@ -384,12 +436,12 @@ LPVOID TrampolinePool::storeStub(LPVOID reroute, LPVOID original, size_t preambl
   spot = AddrAdd(spot, sizeof(LPVOID));
   bufferList.offset += sizeof(LPVOID);
 
-  JitRuntime runtime;
-  X86Assembler assembler(&runtime);
+  HostCode holder;
+  x86::Assembler assembler(&holder.code);
   addCallToStub(assembler, original, reroute);
 #if BOOST_ARCH_X86_64
   // insert backup code
-  *rerouteOffset = assembler.getCodeSize();
+  *rerouteOffset = assembler.offset();
   copyCode(assembler, original, preambleSize);
 #else   // BOOST_ARCH_X86_64
   assembler.embed(original, preambleSize);
@@ -397,7 +449,7 @@ LPVOID TrampolinePool::storeStub(LPVOID reroute, LPVOID original, size_t preambl
   addAbsoluteJump(assembler, reinterpret_cast<uint64_t>(original) + preambleSize);
 
   // adjust relative jumps for move to buffer
-  size_t codeSize = assembler.getCodeSize();
+  size_t codeSize = holder.code.code_size();
 
   m_MaxTrampolineSize =
       std::max(m_MaxTrampolineSize, static_cast<int>(codeSize + sizeof(LPVOID)));
@@ -411,7 +463,7 @@ LPVOID TrampolinePool::storeStub(LPVOID reroute, LPVOID original, size_t preambl
   }
 
   // copy code to buffer
-  codeSize = assembler.relocCode(spot);
+  codeSize = holder.relocateTo(spot);
 
   bufferList.offset += preambleSize + codeSize;
   return spot;
@@ -433,16 +485,16 @@ LPVOID TrampolinePool::storeTrampoline(LPVOID reroute, LPVOID original,
   spot = AddrAdd(spot, sizeof(LPVOID));
   bufferList.offset += sizeof(LPVOID);
 
-  JitRuntime runtime;
-  X86Assembler assembler(&runtime);
+  HostCode holder;
+  x86::Assembler assembler(&holder.code);
   addBarrier(reroute, original, assembler);
   // insert backup code
-  *rerouteOffset = assembler.getCodeSize();
+  *rerouteOffset = assembler.offset();
   assembler.embed(original, static_cast<uint32_t>(preambleSize));
   addAbsoluteJump(assembler, reinterpret_cast<uint64_t>(original) + preambleSize);
 
   // adjust relative jumps for move to buffer
-  size_t codeSize = assembler.getCodeSize();
+  size_t codeSize = holder.code.code_size();
 
   m_MaxTrampolineSize =
       std::max(m_MaxTrampolineSize, static_cast<int>(codeSize + sizeof(LPVOID)));
@@ -461,7 +513,7 @@ LPVOID TrampolinePool::storeTrampoline(LPVOID reroute, LPVOID original,
   }
 
   // copy code to buffer
-  codeSize = static_cast<size_t>(assembler.relocCode(spot));
+  codeSize = holder.relocateTo(spot);
 
   bufferList.offset += preambleSize + codeSize;
 

@@ -149,10 +149,11 @@ private:
    */
   BufferMap::iterator allocateBuffer(LPVOID addressNear);
 
-  void addBarrier(LPVOID rerouteAddr, LPVOID original, asmjit::X86Assembler& assembler);
+  void addBarrier(LPVOID rerouteAddr, LPVOID original,
+                  asmjit::x86::Assembler& assembler);
 
 #if BOOST_ARCH_X86_64
-  void copyCode(asmjit::X86Assembler& assembler, LPVOID source, size_t numBytes);
+  void copyCode(asmjit::x86::Assembler& assembler, LPVOID source, size_t numBytes);
 #endif  // BOOST_ARCH_X86_64
 
   BufferList& getBufferList(LPVOID address);
@@ -166,7 +167,8 @@ public:
   LPVOID barrierInt(LPVOID function);
   LPVOID releaseInt(LPVOID function);
 
-  void addCallToStub(asmjit::X86Assembler& assembler, LPVOID original, LPVOID reroute);
+  void addCallToStub(asmjit::x86::Assembler& assembler, LPVOID original,
+                     LPVOID reroute);
 
 private:
   ///
@@ -176,7 +178,7 @@ private:
   /// \param destination destination address
   /// \note this currently generates a lot code on x64, may be overly complicated
   ///
-  void addAbsoluteJump(asmjit::X86Assembler& assembler, uint64_t destination);
+  void addAbsoluteJump(asmjit::x86::Assembler& assembler, uint64_t destination);
 
   DWORD determinePageSize();
 

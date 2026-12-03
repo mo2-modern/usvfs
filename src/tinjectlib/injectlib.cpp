@@ -58,6 +58,49 @@ typedef BOOL(WINAPI* TSetXStateFeaturesMaskType)(PCONTEXT, DWORD64);
 
 static const size_t MAX_FUNCTIONAME = 20;
 
+namespace
+{
+
+// A code holder for the architecture this library is built for. asmjit does not
+// assert on an instruction it cannot encode: it reports the error to this handler and
+// carries on. The first error is kept so that the stub is never written after one.
+class HostCode : public ErrorHandler
+{
+public:
+  CodeHolder code;
+
+  HostCode()
+  {
+    check(code.init(Environment::host()));
+    code.set_error_handler(this);
+  }
+
+  void handle_error(asmjit::Error err, const char* message, BaseEmitter*) override
+  {
+    if (m_Error == asmjit::Error::kOk) {
+      m_Error   = err;
+      m_Message = (message != nullptr) ? message : stringify_error(err);
+    }
+  }
+
+  // throws if asmjit reported an error, now or earlier
+  void check(asmjit::Error err = asmjit::Error::kOk) const
+  {
+    if (m_Error != asmjit::Error::kOk) {
+      throw std::runtime_error("asmjit: " + m_Message);
+    }
+    if (err != asmjit::Error::kOk) {
+      throw std::runtime_error(std::string("asmjit: ") + stringify_error(err));
+    }
+  }
+
+private:
+  asmjit::Error m_Error = asmjit::Error::kOk;
+  std::string m_Message;
+};
+
+}  // namespace
+
 struct TDataRemote
 {
   TLoadLibraryType loadLibrary;
@@ -70,9 +113,9 @@ struct TDataRemote
 };
 
 #if BOOST_ARCH_X86_64
-void pushAll(X86Assembler& assembler)
+void pushAll(x86::Assembler& assembler)
 {
-  assembler.pushf();
+  assembler.pushfq();
   assembler.push(rax);
   assembler.push(rcx);
   assembler.push(rdx);
@@ -90,7 +133,7 @@ void pushAll(X86Assembler& assembler)
   assembler.push(r15);
 }
 
-void popAll(X86Assembler& assembler)
+void popAll(x86::Assembler& assembler)
 {
   assembler.pop(r15);
   assembler.pop(r14);
@@ -107,14 +150,14 @@ void popAll(X86Assembler& assembler)
   assembler.pop(rdx);
   assembler.pop(rcx);
   assembler.pop(rax);
-  assembler.popf();
+  assembler.popfq();
 }
 #endif  // BOOST_ARCH_X86_64
 
-void addStub(size_t userDataSize, X86Assembler& assembler, bool skipInit,
+void addStub(size_t userDataSize, x86::Assembler& assembler, bool skipInit,
              TDataRemote* localData, TDataRemote* remoteData, LPCSTR initFunction)
 {
-  Label Label_DLLLoaded = assembler.newLabel();
+  Label Label_DLLLoaded = assembler.new_label();
 
 #if BOOST_ARCH_X86_64
   pushAll(assembler);
@@ -141,8 +184,9 @@ void addStub(size_t userDataSize, X86Assembler& assembler, bool skipInit,
 
   // determine address of the init function
   if (initFunction != nullptr) {
-    Label Label_SkipInit = assembler.newLabel();
-    assembler.mov(rcx, rax);  // handle of the dll
+    Label Label_SkipInit = assembler.new_label();
+    // mod_rm() pins this mov to the encoding the previous asmjit emitted (8B /r)
+    assembler.mod_rm().mov(rcx, rax);  // handle of the dll
     assembler.mov(rdx, imm(reinterpret_cast<int64_t>(
                            remoteData->initFunction)));  // name of init function
     assembler.mov(rax, imm((intptr_t)(void*)localData->getProcAddress));
@@ -171,7 +215,7 @@ void addStub(size_t userDataSize, X86Assembler& assembler, bool skipInit,
 
   // save registers
   assembler.push(eax);
-  assembler.pushf();
+  assembler.pushfd();
 
   // call load library for the actual injection
   assembler.push(imm(void_ptr_cast<int64_t>(remoteData->dllName)));
@@ -185,14 +229,14 @@ void addStub(size_t userDataSize, X86Assembler& assembler, bool skipInit,
     error code when debugging. assembler.mov(eax,
     imm((intptr_t)(void*)localData->getLastError)); assembler.call(eax);
     assembler.int3();*/
-  assembler.popf();
+  assembler.popfd();
   assembler.pop(eax);
   assembler.ret();
   assembler.bind(Label_DLLLoaded);
 
   // determine address of the init function
   if (initFunction != nullptr) {
-    Label Label_SkipInit = assembler.newLabel();
+    Label Label_SkipInit = assembler.new_label();
     assembler.push(imm(
         void_ptr_cast<int64_t>(remoteData->initFunction)));  // name of init function
     assembler.push(eax);                                     // handle of the dll
@@ -224,7 +268,7 @@ void addStub(size_t userDataSize, X86Assembler& assembler, bool skipInit,
   }
 
   // restore registers
-  assembler.popf();
+  assembler.popfd();
   assembler.pop(eax);
 
 #endif
@@ -299,9 +343,9 @@ REGWORD WriteInjectionStub(HANDLE processHandle, LPCWSTR dllName, LPCSTR initFun
   // now for the interesting part: write a stub into the target process that is run
   // before any code of the original binary.
 
-  JitRuntime runtime;
+  HostCode holder;
 #if BOOST_ARCH_X86_64
-  X86Assembler assembler(&runtime);
+  x86::Assembler assembler(&holder.code);
   if (returnAddress != 0) {
     // put return address on the stack
     // (this damages rax which hopefully doesn't matter)
@@ -310,7 +354,7 @@ REGWORD WriteInjectionStub(HANDLE processHandle, LPCWSTR dllName, LPCSTR initFun
   }  // otherwise no return address was specified here. It better be on the stack
      // already
 #else
-  X86Assembler assembler(&runtime);
+  x86::Assembler assembler(&holder.code);
   if (returnAddress != 0) {
     assembler.push(imm((intptr_t)(void*)data.returnAddress));
   }
@@ -318,8 +362,9 @@ REGWORD WriteInjectionStub(HANDLE processHandle, LPCWSTR dllName, LPCSTR initFun
 
   addStub(userDataSize, assembler, skipInit, &data, remoteData, initFunction);
   assembler.ret(0);
+  holder.check();
 
-  size_t stubSize = assembler.getCodeSize();
+  size_t stubSize = holder.code.code_size();
 
   // reserve memory for the stub
   PBYTE stubRemote = reinterpret_cast<PBYTE>(
@@ -330,7 +375,7 @@ REGWORD WriteInjectionStub(HANDLE processHandle, LPCWSTR dllName, LPCSTR initFun
   }
 
   // almost there. copy stub to target process
-  if (!WriteProcessMemory(processHandle, stubRemote, assembler.getBuffer(), stubSize,
+  if (!WriteProcessMemory(processHandle, stubRemote, assembler.buffer_data(), stubSize,
                           &written) ||
       (written != stubSize)) {
     throw windows_error("failed to write stub to target process");
